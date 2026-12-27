@@ -1,0 +1,38 @@
+# Local backing services for TraceBench (PostgreSQL 16 + Redis 7).
+# Run `make up` to start both services and wait until their healthchecks pass.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tracebench}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tracebench}
+      POSTGRES_DB: ${POSTGRES_DB:-tracebench}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # Escape `$` as `$$` so Compose passes env vars through to the container shell.
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-tracebench} -d $${POSTGRES_DB:-tracebench}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    # Enable AOF persistence so queued streams survive container restarts.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+# Named volumes persist database and Redis data across container recreation.
+volumes:
+  postgres_data:
+  redis_data:
