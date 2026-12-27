@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/AIlord1501/tracebench/internal/db"
+	"github.com/AIlord1501/tracebench/internal/queue"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -25,23 +26,52 @@ import (
 // usage while still accommodating bulk dataset uploads.
 const maxRequestBodyBytes = 10 << 20
 
+// JobEnqueuer pushes newly created run_result evaluation jobs onto the queue.
+type JobEnqueuer interface {
+	EnqueueEvalJobs(ctx context.Context, runID string, runResultIDs []string) error
+}
+
+// ServerOption configures optional dependencies on Server.
+type ServerOption func(*Server)
+
+// WithEnqueuer overrides the default Redis Streams producer used by POST /v1/runs.
+func WithEnqueuer(e JobEnqueuer) ServerOption {
+	return func(s *Server) {
+		s.enqueuer = e
+	}
+}
+
 // Server handles TraceBench HTTP control-plane requests.
 type Server struct {
-	store  *db.Store
-	redis  *redis.Client
-	logger *slog.Logger
+	store    *db.Store
+	redis    *redis.Client
+	logger   *slog.Logger
+	enqueuer JobEnqueuer
 }
 
 // NewServer constructs an API Server. If logger is nil, slog.Default() is used.
-func NewServer(store *db.Store, redisClient *redis.Client, logger *slog.Logger) *Server {
+// By default, when redisClient is non-nil, POST /v1/runs enqueues newly created
+// jobs onto queue.EvalJobsStream; pass WithEnqueuer to override this behavior.
+func NewServer(store *db.Store, redisClient *redis.Client, logger *slog.Logger, opts ...ServerOption) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{
-		store:  store,
-		redis:  redisClient,
-		logger: logger,
+	var enqueuer JobEnqueuer
+	if redisClient != nil {
+		enqueuer = queue.NewProducer(redisClient)
 	}
+	s := &Server{
+		store:    store,
+		redis:    redisClient,
+		logger:   logger,
+		enqueuer: enqueuer,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
 
 // Routes registers all Milestone 1 endpoints using Go 1.22+ method routing.
@@ -332,6 +362,30 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if created {
+		// CreateOrGetRun has already committed tx.Commit() before returning created=true.
+		// Enqueue strictly on brand-new runs (202 Accepted), never on 200 OK replays.
+		if len(run.RunResults) > 0 && s.enqueuer != nil {
+			resultIDs := make([]string, len(run.RunResults))
+			for i, rr := range run.RunResults {
+				resultIDs[i] = rr.ID
+			}
+			enqCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			enqErr := s.enqueuer.EnqueueEvalJobs(enqCtx, run.ID, resultIDs)
+			cancel()
+			if enqErr != nil {
+				s.logger.Error(
+					"enqueue_eval_jobs_failed",
+					"project_id", project.ID,
+					"run_id", run.ID,
+					"job_count", len(resultIDs),
+					"error", enqErr,
+				)
+				writeJSON(w, http.StatusServiceUnavailable, errorResponse{
+					Error: "run created but failed to enqueue evaluation jobs",
+				})
+				return
+			}
+		}
 		writeJSON(w, http.StatusAccepted, run)
 		return
 	}

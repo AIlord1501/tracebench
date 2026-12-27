@@ -7,12 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 )
 
-// Config holds runtime configuration for the TraceBench API server.
+// Config holds runtime configuration for the TraceBench API server and eval worker.
 type Config struct {
 	// Port is the TCP port the HTTP server binds to (env: PORT, default: "8080").
 	Port string
@@ -28,11 +29,22 @@ type Config struct {
 	RedisPassword string
 	// RedisDB selects the Redis logical database index and must be >= 0 (env: REDIS_DB, default: 0).
 	RedisDB int
+	// LLMMode selects the LLM execution backend: "mock" or "live" (env: LLM_MODE, default: "mock").
+	LLMMode string
+	// LLMBaseURL is the OpenAI-compatible API base URL (env: LLM_BASE_URL, default: "http://localhost:11434/v1").
+	// Validated as an http/https URL with a non-empty host when LLMMode is "live".
+	LLMBaseURL string
+	// LLMAPIKey is the optional Bearer token for live LLM requests (env: LLM_API_KEY, default: "").
+	// May be empty in live mode for local Ollama servers.
+	LLMAPIKey string
+	// WorkerConcurrency bounds simultaneous LLM evaluation jobs per worker process
+	// and must be >= 1 (env: WORKER_CONCURRENCY, default: 5).
+	WorkerConcurrency int
 }
 
 // Load reads an optional .env file from the working directory (without overriding
-// already-set process environment variables), validates REDIS_DB as a non-negative
-// integer, and returns the resolved Config with development defaults.
+// already-set process environment variables), validates numeric and LLM settings,
+// and returns the resolved Config with development defaults.
 func Load() (Config, error) {
 	if err := loadDotEnv(".env"); err != nil {
 		return Config{}, fmt.Errorf("load .env: %w", err)
@@ -50,16 +62,60 @@ func Load() (Config, error) {
 		redisDB = v
 	}
 
+	llmMode := strings.ToLower(getEnv("LLM_MODE", "mock"))
+	if llmMode != "mock" && llmMode != "live" {
+		return Config{}, fmt.Errorf("invalid LLM_MODE %q: must be \"mock\" or \"live\"", llmMode)
+	}
+
+	llmBaseURL := getEnv("LLM_BASE_URL", "http://localhost:11434/v1")
+	if llmMode == "live" {
+		if err := validateHTTPURL(llmBaseURL); err != nil {
+			return Config{}, fmt.Errorf("invalid LLM_BASE_URL %q: %w", llmBaseURL, err)
+		}
+	}
+
+	workerConcurrency := 5
+	if raw := strings.TrimSpace(os.Getenv("WORKER_CONCURRENCY")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid WORKER_CONCURRENCY %q: %w", raw, err)
+		}
+		if v < 1 {
+			return Config{}, fmt.Errorf("invalid WORKER_CONCURRENCY %q: must be >= 1", raw)
+		}
+		workerConcurrency = v
+	}
+
 	cfg := Config{
-		Port:          getEnv("PORT", "8080"),
-		LogLevel:      getEnv("LOG_LEVEL", "info"),
-		DatabaseURL:   getEnv("DATABASE_URL", "postgres://tracebench:tracebench@localhost:5432/tracebench?sslmode=disable"),
-		RedisAddr:     getEnv("REDIS_ADDR", "localhost:6379"),
-		RedisPassword: os.Getenv("REDIS_PASSWORD"),
-		RedisDB:       redisDB,
+		Port:              getEnv("PORT", "8080"),
+		LogLevel:          getEnv("LOG_LEVEL", "info"),
+		DatabaseURL:       getEnv("DATABASE_URL", "postgres://tracebench:tracebench@localhost:5432/tracebench?sslmode=disable"),
+		RedisAddr:         getEnv("REDIS_ADDR", "localhost:6379"),
+		RedisPassword:     os.Getenv("REDIS_PASSWORD"),
+		RedisDB:           redisDB,
+		LLMMode:           llmMode,
+		LLMBaseURL:        llmBaseURL,
+		LLMAPIKey:         strings.TrimSpace(os.Getenv("LLM_API_KEY")),
+		WorkerConcurrency: workerConcurrency,
 	}
 
 	return cfg, nil
+}
+
+// validateHTTPURL verifies rawURL is a valid http or https URL with a non-empty host.
+func validateHTTPURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("scheme must be http or https")
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("host must not be empty")
+	}
+	return nil
 }
 
 // SlogLevel maps LogLevel (case-insensitive) to a slog.Level, accepting

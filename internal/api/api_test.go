@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,12 +18,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/AIlord1501/tracebench/internal/api"
 	"github.com/AIlord1501/tracebench/internal/config"
 	"github.com/AIlord1501/tracebench/internal/db"
+	"github.com/AIlord1501/tracebench/internal/queue"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -35,13 +38,25 @@ type testEnv struct {
 		ID     string
 		APIKey string
 	}
+	mu          sync.Mutex
+	trackedRuns []string
+}
+
+func (e *testEnv) trackRun(runID string) {
+	if runID == "" {
+		return
+	}
+	e.mu.Lock()
+	e.trackedRuns = append(e.trackedRuns, runID)
+	e.mu.Unlock()
 }
 
 // setupTestEnv connects to PostgreSQL and Redis, applies migrations, starts an
 // httptest.Server wrapping api.Server.Routes, and registers cleanup handlers.
 // Deleting the created project removes its datasets, test cases, runs, and
-// run_results automatically via ON DELETE CASCADE foreign keys.
-func setupTestEnv(t *testing.T) *testEnv {
+// run_results automatically via ON DELETE CASCADE foreign keys; Redis stream
+// entries created for tracked runs are also deleted in cleanup.
+func setupTestEnv(t *testing.T, opts ...api.ServerOption) *testEnv {
 	t.Helper()
 
 	cfg, err := config.Load()
@@ -77,7 +92,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 
 	store := db.NewStore(pool)
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	apiServer := api.NewServer(store, redisClient, logger)
+	apiServer := api.NewServer(store, redisClient, logger, opts...)
 	ts := httptest.NewServer(apiServer.Routes())
 	t.Cleanup(ts.Close)
 
@@ -87,16 +102,64 @@ func setupTestEnv(t *testing.T) *testEnv {
 		redis:  redisClient,
 	}
 
-	// Clean up any project created during this test via CASCADE delete.
+	// Clean up test Redis stream entries and Postgres project rows (CASCADE) in LIFO order
+	// before pool and redisClient are closed.
 	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanCancel()
+
+		env.mu.Lock()
+		runs := append([]string(nil), env.trackedRuns...)
+		env.mu.Unlock()
+
+		if len(runs) > 0 {
+			runSet := make(map[string]struct{}, len(runs))
+			for _, id := range runs {
+				runSet[id] = struct{}{}
+			}
+			msgs, err := redisClient.XRange(cleanCtx, queue.EvalJobsStream, "-", "+").Result()
+			if err == nil {
+				var delIDs []string
+				for _, m := range msgs {
+					if rid, ok := m.Values[queue.FieldRunID].(string); ok {
+						if _, match := runSet[rid]; match {
+							delIDs = append(delIDs, m.ID)
+						}
+					}
+				}
+				if len(delIDs) > 0 {
+					_ = redisClient.XDel(cleanCtx, queue.EvalJobsStream, delIDs...).Err()
+				}
+				// Delete the empty stream key only if zero messages and zero groups exist.
+				if xlen, err := redisClient.XLen(cleanCtx, queue.EvalJobsStream).Result(); err == nil && xlen == 0 {
+					if groups, gerr := redisClient.XInfoGroups(cleanCtx, queue.EvalJobsStream).Result(); gerr == nil && len(groups) == 0 {
+						_ = redisClient.Del(cleanCtx, queue.EvalJobsStream).Err()
+					}
+				}
+			}
+		}
+
 		if env.project.ID != "" {
-			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cleanCancel()
 			_, _ = pool.Exec(cleanCtx, `DELETE FROM projects WHERE id = $1`, env.project.ID)
 		}
 	})
 
 	return env
+}
+
+func streamMessagesForRun(t *testing.T, rdb *redis.Client, stream, runID string) []redis.XMessage {
+	t.Helper()
+	msgs, err := rdb.XRange(context.Background(), stream, "-", "+").Result()
+	if err != nil {
+		t.Fatalf("XRange %s: %v", stream, err)
+	}
+	var out []redis.XMessage
+	for _, m := range msgs {
+		if rid, ok := m.Values[queue.FieldRunID].(string); ok && rid == runID {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // doJSONRequest sends an HTTP request with optional JSON body, Bearer API key,
@@ -348,8 +411,21 @@ func TestMilestone1EndToEnd(t *testing.T) {
 			}
 		}
 		createdRunID = first.ID
+		env.trackRun(first.ID)
 
-		// Replay -> 200 OK with same ID and no duplicates
+		// Verify Redis stream received exactly one job per run_result on 202 Accepted.
+		streamMsgs := streamMessagesForRun(t, env.redis, queue.EvalJobsStream, first.ID)
+		if len(streamMsgs) != testCaseCount {
+			t.Fatalf("stream entries for run %s after 202 = %d, want %d", first.ID, len(streamMsgs), testCaseCount)
+		}
+		for i, rr := range first.RunResults {
+			gotRRID, _ := streamMsgs[i].Values[queue.FieldRunResultID].(string)
+			if gotRRID != rr.ID {
+				t.Errorf("streamMsgs[%d].run_result_id = %q, want %q", i, gotRRID, rr.ID)
+			}
+		}
+
+		// Replay -> 200 OK with same ID and zero additional Redis stream messages.
 		resp2, body2 := doJSONRequest(t, http.MethodPost, baseURL+"/v1/runs", apiKey, headers, runBody)
 		if resp2.StatusCode != http.StatusOK {
 			t.Fatalf("replay POST /v1/runs status = %d, want 200; body = %s", resp2.StatusCode, string(body2))
@@ -363,6 +439,10 @@ func TestMilestone1EndToEnd(t *testing.T) {
 		}
 		if len(replay.RunResults) != testCaseCount {
 			t.Fatalf("replay len(run_results) = %d, want %d", len(replay.RunResults), testCaseCount)
+		}
+		streamMsgsAfterReplay := streamMessagesForRun(t, env.redis, queue.EvalJobsStream, first.ID)
+		if len(streamMsgsAfterReplay) != testCaseCount {
+			t.Fatalf("stream entries for run %s after 200 replay = %d, want %d (must not enqueue on replay)", first.ID, len(streamMsgsAfterReplay), testCaseCount)
 		}
 
 		var runCount, resultCount int
@@ -468,9 +548,16 @@ func TestMilestone1EndToEnd(t *testing.T) {
 				t.Fatalf("worker %d got runID %q, want %q", i, o.runID, sharedRunID)
 			}
 		}
+		env.trackRun(sharedRunID)
 
 		if accepted != 1 || okCount != workers-1 {
 			t.Fatalf("concurrent statuses: accepted=%d (want 1), ok=%d (want %d)", accepted, okCount, workers-1)
+		}
+
+		// Verify only the single 202 winner enqueued jobs (no duplicate entries from the 9x 200 replays).
+		raceStreamMsgs := streamMessagesForRun(t, env.redis, queue.EvalJobsStream, sharedRunID)
+		if len(raceStreamMsgs) != testCaseCount {
+			t.Fatalf("stream entries for concurrent run %s = %d, want %d", sharedRunID, len(raceStreamMsgs), testCaseCount)
 		}
 	})
 
@@ -504,4 +591,66 @@ func TestMilestone1EndToEnd(t *testing.T) {
 			t.Fatalf("GET cross-project run status = %d, want 404", resp.StatusCode)
 		}
 	})
+}
+
+type failingEnqueuer struct {
+	calls atomic.Int32
+	err   error
+}
+
+func (f *failingEnqueuer) EnqueueEvalJobs(_ context.Context, _ string, _ []string) error {
+	f.calls.Add(1)
+	return f.err
+}
+
+func TestCreateRunEnqueueFailureReturns503(t *testing.T) {
+	if os.Getenv("SKIP_INTEGRATION") == "1" {
+		t.Skip("SKIP_INTEGRATION=1")
+	}
+
+	fake := &failingEnqueuer{err: errors.New("redis unavailable")}
+	env := setupTestEnv(t, api.WithEnqueuer(fake))
+	baseURL := env.server.URL
+
+	projectID, apiKey := createTestProject(t, baseURL, "enqueue-fail-project")
+	env.project.ID = projectID
+	env.project.APIKey = apiKey
+
+	dsResp, dsBody := doJSONRequest(t, http.MethodPost, baseURL+"/v1/datasets", apiKey, nil, map[string]any{
+		"name": "ds-fail",
+		"test_cases": []map[string]any{
+			{"input_json": map[string]string{"q": "hello"}},
+		},
+	})
+	if dsResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /v1/datasets status = %d, want 201; body = %s", dsResp.StatusCode, string(dsBody))
+	}
+	var ds db.Dataset
+	if err := json.Unmarshal(dsBody, &ds); err != nil {
+		t.Fatalf("decode dataset: %v", err)
+	}
+
+	headers := map[string]string{"Idempotency-Key": "idem-enq-fail-001"}
+	runBody := map[string]any{
+		"dataset_id":      ds.ID,
+		"prompt_template": "Answer: {{q}}",
+	}
+
+	// Brand-new run encounters Redis failure after DB commit -> 503 Service Unavailable.
+	resp, body := doJSONRequest(t, http.MethodPost, baseURL+"/v1/runs", apiKey, headers, runBody)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /v1/runs with failing enqueuer status = %d, want 503; body = %s", resp.StatusCode, string(body))
+	}
+	if fake.calls.Load() != 1 {
+		t.Fatalf("enqueuer calls = %d, want 1", fake.calls.Load())
+	}
+
+	// Subsequent replay finds existing run -> 200 OK without invoking enqueuer again.
+	resp2, body2 := doJSONRequest(t, http.MethodPost, baseURL+"/v1/runs", apiKey, headers, runBody)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("replay POST /v1/runs status = %d, want 200; body = %s", resp2.StatusCode, string(body2))
+	}
+	if fake.calls.Load() != 1 {
+		t.Fatalf("enqueuer calls after 200 replay = %d, want still 1", fake.calls.Load())
+	}
 }

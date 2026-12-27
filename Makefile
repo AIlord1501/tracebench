@@ -1,5 +1,5 @@
-# TraceBench development workflow targets (Milestone 1).
-.PHONY: up down migrate run-api test
+# TraceBench development workflow targets.
+.PHONY: up down migrate run-api run-worker test
 
 # Start PostgreSQL 16 and Redis 7 containers and wait until both are healthy.
 up:
@@ -16,6 +16,10 @@ migrate:
 # Run the HTTP control-plane API server locally.
 run-api:
 	go run ./cmd/api
+
+# Run the Redis Streams concurrent eval worker locally.
+run-worker:
+	go run ./cmd/worker
 
 # Run all Go tests with the race detector enabled (requires `make up`).
 test:
